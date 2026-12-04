@@ -61,19 +61,20 @@ export interface LogEntry {
 }
 
 export const GLOBAL_CONFIG = {
-  sampleWindow: 20,
-  alpha: 2.0 / 21.0,
-  evictThreshold: 2,
+  sampleWindow: 50,
+  alpha: 2.0 / 51.0,
+  delayAlpha: 0.25,
+  evictThreshold: 4,
   maxBackupTarget: 10,
-  pingTimes: 2,
+  pingTimes: 3,
   healthCheckConcurrency: 6,
-  healthCheckIntervalMs: 12_000,
+  healthCheckIntervalMs: 15_000,
   warmingDurationMs: 20_000,
   stickyBaseIntervalMs: 10_000,
   stickyIncrementIntervalMs: 5_000,
   stickySlotTtlMs: 15_000,
   stickySlotExpandIntervalMs: 2_000,
-  requestTimeoutMs: 1_500,
+  requestTimeoutMs: 2_500,
 } as const;
 
 export const DEFAULT_SERVICE_CONFIG: ServiceConfig = {

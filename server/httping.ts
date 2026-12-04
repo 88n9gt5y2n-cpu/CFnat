@@ -231,10 +231,13 @@ export function httpPingFast(
   signal?: AbortSignal,
   singleProbe = false,
 ): Promise<PingResultDetail | null> {
-  const fastTimeoutMs = Math.min(config.timeoutMs, Math.max(delayLimit + 350, 1000));
+  const minForScheme = config.scheme === 'https'
+    ? Math.max(1800, delayLimit * 3 + 500)
+    : Math.max(1200, delayLimit * 2 + 400);
+  const fastTimeoutMs = Math.min(Math.max(config.timeoutMs, minForScheme), 4000);
   return httpPingMulti(ip, config, signal, {
     pingTimes: singleProbe ? 1 : 2,
-    gapMs: 25,
+    gapMs: 30,
     failFast: true,
     timeoutMs: fastTimeoutMs,
   });

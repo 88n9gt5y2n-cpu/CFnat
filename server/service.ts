@@ -359,12 +359,17 @@ export class ServiceState {
     markCooldown: (ip: string, ms: number) => void,
     signal: AbortSignal,
   ): Promise<void> {
-    const resultCache: Array<{ ip: string; port: number; delay: number; colo: string | null }> = [];
+    const resultCache: Array<{ ip: string; port: number; delay: number; colo: string | null; cachedAt: number }> = [];
     const maxCache = 50;
 
     const tryFillFromCache = () => {
+      const now = Date.now();
+      while (resultCache.length > 0 && now - resultCache[0].cachedAt > 60_000) {
+        resultCache.shift();
+      }
       while (resultCache.length > 0) {
         const item = resultCache.shift()!;
+        if (now - item.cachedAt > 60_000) continue;
         const res = lb.tryAddBackend(item.ip, item.port, item.delay, item.colo, true);
         if (res === 'full') {
           resultCache.unshift(item);
@@ -413,30 +418,32 @@ export class ServiceState {
           .then((res) => {
             if (signal.aborted) return;
             if (!res || res.coloMismatch) {
-              markCooldown(ip, 15_000);
+              markCooldown(ip, 20_000);
               return;
             }
             if (res.delay <= delayLimit) {
-              const allowUpgrade = lb.shouldPause();
+              const allowUpgrade = lb.primaryFull();
               const addRes = lb.tryAddBackend(res.ip, res.port, res.delay, res.colo, allowUpgrade);
               if (addRes === 'full') {
-                if (!allowUpgrade && resultCache.length < maxCache) {
+                if (!lb.shouldPause() && resultCache.length < maxCache) {
                   resultCache.push({
                     ip: res.ip,
                     port: res.port,
                     delay: res.delay,
                     colo: res.colo,
+                    cachedAt: Date.now(),
                   });
+                  resultCache.sort((a, b) => a.delay - b.delay);
                 } else {
-                  markCooldown(ip, 10_000);
+                  markCooldown(ip, 30_000);
                 }
               }
             } else {
-              markCooldown(ip, 12_000);
+              markCooldown(ip, 20_000);
             }
           })
           .catch(() => {
-            markCooldown(ip, 15_000);
+            markCooldown(ip, 20_000);
           })
           .finally(() => {
             inFlight.delete(p);

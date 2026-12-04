@@ -2,10 +2,10 @@ import net from 'node:net';
 import { LoadBalancer, Backend } from './loadbalancer.ts';
 import { pushLog } from './log.ts';
 
-const CONNECT_TIMEOUT_MS = 2000;
+const CONNECT_TIMEOUT_MS = 2500;
 const PEEK_TIMEOUT_MS = 5000;
 const FAST_FAIL_THRESHOLD_MS = 3000;
-const FAST_FAIL_LIMIT = 2;
+const FAST_FAIL_LIMIT = 3;
 
 export function parseSocketAddr(addr: string): { host: string; port: number } | null {
   const trimmed = addr.trim();
@@ -46,6 +46,7 @@ function raceConnect(
         return;
       }
       resolved = true;
+      lb.record(backend, null, 0);
       backend.recordSuccess();
       for (const s of sockets) {
         if (s !== socket) s.destroy();
@@ -56,7 +57,7 @@ function raceConnect(
     const markFail = (b: Backend) => {
       lb.record(b, null, 1.0);
       b.recordFailure();
-      if (b.consecutiveFailures() >= 2) {
+      if (b.consecutiveFailures() >= 3) {
         lb.removeBackendImmediately(b, '转发连接失败');
       } else {
         lb.checkAndEvict(b);
@@ -280,6 +281,7 @@ export class ForwardServer {
 
       const lifetime = Date.now() - connectStart;
       if (hadError && lifetime < FAST_FAIL_THRESHOLD_MS) {
+        lb.record(backend, null, 1.0);
         backend.recordFastFail();
         if (backend.getFastFailCount() >= FAST_FAIL_LIMIT) {
           lb.removeBackendImmediately(backend, '连续快速断开');
@@ -290,7 +292,8 @@ export class ForwardServer {
       }
     };
 
-    client.on('error', () => finish(true));
+    // Client socket aborts/resets are normal browser behavior and must not poison backend loss metrics.
+    client.on('error', () => finish(false));
     upstream.on('error', () => finish(true));
     client.on('close', () => finish(false));
     upstream.on('close', () => finish(false));

@@ -6,12 +6,15 @@ import { pushLog } from './log.ts';
 
 type BackendStateKind = 'warming' | 'active' | 'isolated' | 'removed';
 
-const DELAY_COMPARE_THRESHOLD = 20.0;
+const DELAY_COMPARE_THRESHOLD = 15.0;
 const LOSS_COMPARE_THRESHOLD = 0.01;
-const MAX_CONSECUTIVE_FAILURES = 2;
+const MAX_CONSECUTIVE_FAILURES = 3;
 const PRIMARY_CHECK_INTERVAL_MULT = 2;
 const MIN_BACKUP_TARGET = 2;
-const UPGRADE_DELAY_MARGIN_MS = 20;
+const PRIMARY_UPGRADE_MARGIN_MS = 20;
+const PRIMARY_UPGRADE_RATIO = 0.85;
+const BACKUP_UPGRADE_MARGIN_MS = 15;
+const BACKUP_UPGRADE_RATIO = 0.9;
 
 export class Backend {
   readonly ip: string;
@@ -44,15 +47,16 @@ export class Backend {
       ? 1
       : Math.min(this.sampleCount + 1, GLOBAL_CONFIG.sampleWindow);
 
-    const alpha = GLOBAL_CONFIG.alpha;
     if (delayMs !== null) {
+      const dAlpha = GLOBAL_CONFIG.delayAlpha;
       this.avgDelay = isFirst
         ? delayMs
-        : this.avgDelay * (1 - alpha) + delayMs * alpha;
+        : this.avgDelay * (1 - dAlpha) + delayMs * dAlpha;
     }
+    const lAlpha = GLOBAL_CONFIG.alpha;
     this.avgLoss = isFirst
       ? loss
-      : this.avgLoss * (1 - alpha) + loss * alpha;
+      : this.avgLoss * (1 - lAlpha) + loss * lAlpha;
   }
 
   getAvgDelay(): number {
@@ -263,6 +267,28 @@ export class LoadBalancer {
     for (const w of waiters) w(ready);
   }
 
+  private sortPools(): void {
+    const cmpBestFirst = (a: Backend, b: Backend): number => {
+      const aSel = a.isSelectable() ? 0 : 1;
+      const bSel = b.isSelectable() ? 0 : 1;
+      if (aSel !== bSel) return aSel - bSel;
+      return Backend.cmpEviction(b, a);
+    };
+    this.primary.sort(cmpBestFirst);
+    this.backup.sort(cmpBestFirst);
+  }
+
+  private trimBackupToTarget(): void {
+    this.sortPools();
+    while (this.backup.length > this.backupTarget) {
+      const retired = this.backup.pop();
+      if (retired) {
+        retired.markRemoved();
+        this.ipSet.delete(retired.ip);
+      }
+    }
+  }
+
   tryAddBackend(
     ip: string,
     port: number,
@@ -276,6 +302,7 @@ export class LoadBalancer {
     if (this.primary.length < this.primaryTarget) {
       this.primary.push(backend);
       this.ipSet.add(ip);
+      this.sortPools();
       this.ensureStickySlotsImmediate();
       this.notifyFirstBackend(true);
       this.onChange?.();
@@ -286,7 +313,7 @@ export class LoadBalancer {
     if (this.backup.length < this.backupTarget) {
       this.backup.push(backend);
       this.ipSet.add(ip);
-      this.backup.sort((a, b) => Backend.cmpEviction(b, a));
+      this.sortPools();
       this.ensureStickySlotsImmediate();
       this.notifyFirstBackend(true);
       this.onChange?.();
@@ -294,25 +321,59 @@ export class LoadBalancer {
       return 'backup';
     }
 
+    if (allowUpgrade && this.primary.length > 0) {
+      this.sortPools();
+      const worstPrimary = this.primary[this.primary.length - 1];
+      const worstDelay = worstPrimary.getAvgDelay();
+      const primaryShouldUpgrade =
+        worstPrimary.isIsolated() ||
+        worstPrimary.getLossRate() > this.lossThreshold ||
+        (delay + PRIMARY_UPGRADE_MARGIN_MS <= worstDelay &&
+          delay <= worstDelay * PRIMARY_UPGRADE_RATIO);
+
+      if (primaryShouldUpgrade) {
+        this.primary.pop();
+        this.primary.push(backend);
+        this.ipSet.add(ip);
+        if (!worstPrimary.isIsolated() && worstPrimary.getLossRate() <= this.lossThreshold) {
+          this.backup.push(worstPrimary);
+          this.trimBackupToTarget();
+        } else {
+          worstPrimary.markRemoved();
+          this.ipSet.delete(worstPrimary.ip);
+        }
+        this.sortPools();
+        this.ensureStickySlotsImmediate();
+        this.onChange?.();
+        pushLog(
+          'INFO',
+          `[★] ${backend.label} ${Math.round(delay)}ms 替换高延迟节点 ${worstPrimary.label} (${Math.round(worstDelay)}ms)`,
+        );
+        return 'upgraded';
+      }
+    }
+
     if (allowUpgrade && this.backup.length > 0) {
-      this.backup.sort((a, b) => Backend.cmpEviction(b, a));
+      this.sortPools();
       const worstBackup = this.backup[this.backup.length - 1];
+      const worstBackupDelay = worstBackup.getAvgDelay();
       if (
         worstBackup &&
         (worstBackup.isIsolated() ||
-          worstBackup.getLossRate() > 0.05 ||
-          delay + UPGRADE_DELAY_MARGIN_MS < worstBackup.getAvgDelay())
+          worstBackup.getLossRate() > this.lossThreshold ||
+          (delay + BACKUP_UPGRADE_MARGIN_MS <= worstBackupDelay &&
+            delay <= worstBackupDelay * BACKUP_UPGRADE_RATIO))
       ) {
         this.backup.pop();
         worstBackup.markRemoved();
         this.ipSet.delete(worstBackup.ip);
         this.backup.push(backend);
         this.ipSet.add(ip);
-        this.backup.sort((a, b) => Backend.cmpEviction(b, a));
+        this.sortPools();
         this.onChange?.();
         pushLog(
           'INFO',
-          `[↻] ${backend.label} ${Math.round(delay)}ms 替换较慢备选 ${worstBackup.label} (${Math.round(worstBackup.getAvgDelay())}ms)`,
+          `[↻] ${backend.label} ${Math.round(delay)}ms 替换较慢备选 ${worstBackup.label} (${Math.round(worstBackupDelay)}ms)`,
         );
         return 'upgraded';
       }
@@ -482,10 +543,31 @@ export class LoadBalancer {
     this.onResume?.();
   }
 
+  private pickBestUnused(pool: Backend[], usedIps: Set<string>): Backend | null {
+    let best: Backend | null = null;
+    for (const b of pool) {
+      if (!b.isSelectable() || usedIps.has(b.ip)) continue;
+      if (!best) {
+        best = b;
+        continue;
+      }
+      if (b.connections !== best.connections) {
+        if (b.connections < best.connections) best = b;
+      } else if (b.getAvgDelay() < best.getAvgDelay()) {
+        best = b;
+      }
+    }
+    return best;
+  }
+
   private ensureStickySlotsImmediate(): void {
     const now = Date.now();
+    const primarySet = new Set(this.primary);
     this.stickySlots = this.stickySlots.filter(
-      (s) => !s.backend.isIsolated() && !s.backend.isRemoved(),
+      (s) =>
+        !s.backend.isIsolated() &&
+        !s.backend.isRemoved() &&
+        (this.primary.length === 0 || primarySet.has(s.backend)),
     );
 
     const pool = this.primary.length > 0 ? this.primary : this.backup;
@@ -493,13 +575,7 @@ export class LoadBalancer {
 
     const usedIps = new Set(this.stickySlots.map((s) => s.backend.ip));
     while (this.stickySlots.length < this.maxStickySlots) {
-      let best: Backend | null = null;
-      for (const b of pool) {
-        if (!b.isSelectable() || usedIps.has(b.ip)) continue;
-        if (!best || b.connections < best.connections) {
-          best = b;
-        }
-      }
+      const best = this.pickBestUnused(pool, usedIps);
       if (!best) break;
       usedIps.add(best.ip);
       const intervalMs =
@@ -524,21 +600,10 @@ export class LoadBalancer {
       return now - s.lastAccessAt < GLOBAL_CONFIG.stickySlotTtlMs;
     });
 
-    const getUnused = (usedIps: Set<string>): Backend | null => {
-      let best: Backend | null = null;
-      for (const b of pool) {
-        if (!b.isSelectable() || usedIps.has(b.ip)) continue;
-        if (!best || b.connections < best.connections) {
-          best = b;
-        }
-      }
-      return best;
-    };
-
     const usedIps = new Set(this.stickySlots.map((s) => s.backend.ip));
     for (const s of this.stickySlots) {
       if (now - s.lastSwitchAt >= s.intervalMs) {
-        const nextB = getUnused(usedIps);
+        const nextB = this.pickBestUnused(pool, usedIps);
         if (nextB) {
           usedIps.add(nextB.ip);
           s.backend = nextB;
@@ -548,6 +613,49 @@ export class LoadBalancer {
     }
 
     this.ensureStickySlotsImmediate();
+  }
+
+  private promoteFasterFromBackup(): void {
+    if (this.primary.length === 0 || this.backup.length === 0) return;
+    this.sortPools();
+    let swapped = 0;
+    while (this.backup.length > 0 && this.primary.length > 0) {
+      const bestBackup = this.backup[0];
+      const worstPrimary = this.primary[this.primary.length - 1];
+      if (!bestBackup || !worstPrimary) break;
+      if (
+        !bestBackup.isSelectable() ||
+        bestBackup.getLossRate() > this.lossThreshold ||
+        bestBackup.getAvgDelay() > this.delayThreshold
+      ) {
+        break;
+      }
+      const bDelay = bestBackup.getAvgDelay();
+      const pDelay = worstPrimary.getAvgDelay();
+      const shouldSwap =
+        worstPrimary.isIsolated() ||
+        worstPrimary.getLossRate() > this.lossThreshold ||
+        (bDelay + PRIMARY_UPGRADE_MARGIN_MS <= pDelay &&
+          bDelay <= pDelay * PRIMARY_UPGRADE_RATIO);
+      if (!shouldSwap) break;
+
+      this.backup.shift();
+      this.primary.pop();
+      bestBackup.markActive();
+      this.primary.push(bestBackup);
+      this.backup.push(worstPrimary);
+      this.sortPools();
+      swapped += 1;
+      pushLog(
+        'INFO',
+        `[★] 备选 ${bestBackup.label} (${Math.round(bDelay)}ms) 优胜晋升，替换 ${worstPrimary.label} (${Math.round(pDelay)}ms)`,
+      );
+    }
+    if (swapped > 0) {
+      this.trimBackupToTarget();
+      this.ensureStickySlotsImmediate();
+      this.onChange?.();
+    }
   }
 
   private cleanupRemoved(): void {
@@ -634,14 +742,18 @@ export class LoadBalancer {
     backend.record(null, 1.0);
     backend.recordFailure();
 
-    if (!isPrimary || backend.isIsolated() || backend.consecutiveFailures() >= MAX_CONSECUTIVE_FAILURES) {
+    if (
+      backend.isIsolated() ||
+      backend.consecutiveFailures() >= MAX_CONSECUTIVE_FAILURES ||
+      (!isPrimary && backend.consecutiveFailures() >= 2)
+    ) {
       backend.markRemoved();
-      pushLog('WARN', `[-] ${backend.label} 移除 (无响应)`);
+      pushLog('WARN', `[-] ${backend.label} 移除 (连续无响应)`);
       return true;
     }
 
-    // First failure on an active primary node: isolate immediately if possible so traffic switches away
-    if (this.tryDeactivate()) {
+    // Isolate primary node after 2 consecutive failed health checks so traffic shifts away cleanly
+    if (isPrimary && backend.consecutiveFailures() >= 2 && this.tryDeactivate()) {
       backend.markIsolated();
       pushLog(
         'WARN',
@@ -700,12 +812,13 @@ export class LoadBalancer {
     if (isPrimary) {
       this.refillFromBackup();
     } else {
-      this.backup.sort((a, b) => Backend.cmpEviction(b, a));
       if (this.primary.length < this.primaryTarget) {
         this.refillFromBackup();
       }
       this.nextHealthCheckAt = Date.now() + GLOBAL_CONFIG.healthCheckIntervalMs;
     }
+    this.sortPools();
+    this.promoteFasterFromBackup();
     this.maintainStickySlots();
     this.onChange?.();
   }
