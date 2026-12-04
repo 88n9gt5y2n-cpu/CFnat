@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -5,18 +6,36 @@ import type { NextFunction, Request, Response } from 'express';
 import { ServiceState } from './server/service.ts';
 import type { StartRequest } from './server/types.ts';
 import { clearLogs, getLogs } from './server/log.ts';
+import { EMBEDDED_ASSETS } from './server/embedded_assets.ts';
 import {
   testWebsiteThroughIp,
   validatePublicIp,
   validatePublicSiteUrl,
 } from './server/site_test.ts';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+function resolveCurrentDir(): string {
+  if (typeof __dirname !== 'undefined') return __dirname;
+  return path.dirname(fileURLToPath(import.meta.url));
+}
+
+function isRunningAsSea(): boolean {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const sea = process.getBuiltinModule?.('node:sea') as
+      | { isSea?: () => boolean }
+      | undefined;
+    return Boolean(sea?.isSea?.());
+  } catch {
+    return false;
+  }
+}
+
+const currentDir = resolveCurrentDir();
+const runningAsSea = isRunningAsSea();
 
 const PORT = Number(process.env.PORT || 3000);
-const HOST = process.env.HOST || '0.0.0.0';
-const IS_PROD = process.env.NODE_ENV === 'production';
+const HOST = process.env.HOST || (runningAsSea ? '127.0.0.1' : '0.0.0.0');
+const IS_PROD = runningAsSea || process.env.NODE_ENV === 'production';
 
 const service = new ServiceState();
 const app = express();
@@ -173,18 +192,32 @@ app.get('/api/stream', (req, res) => {
 
 async function startServer(): Promise<void> {
   if (!IS_PROD) {
-    const { createServer: createViteServer } = await import('vite');
+    const vitePkg = 'vite';
+    const { createServer: createViteServer } = await import(vitePkg);
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
-    const distDir = path.join(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('/{*path}', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+  } else if (Object.keys(EMBEDDED_ASSETS).length > 0) {
+    app.get('/{*path}', (req, res) => {
+      const reqPath = req.path === '/' ? '/index.html' : req.path;
+      const asset = EMBEDDED_ASSETS[reqPath] ?? EMBEDDED_ASSETS['/index.html'];
+      if (!asset) {
+        res.status(404).send('Not found');
+        return;
+      }
+      res.setHeader('Content-Type', asset.mime);
+      res.send(Buffer.from(asset.base64, 'base64'));
     });
+  } else {
+    const distDir = path.join(currentDir, 'dist');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('/{*path}', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
   }
 
   app.listen(PORT, HOST, () => {

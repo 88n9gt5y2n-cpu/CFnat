@@ -16,49 +16,59 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Setup Node.js (for Vite web UI)
+      - name: Setup Node.js
         if: hashFiles('package.json') != ''
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: '22'
 
-      - name: Build Vite web UI
+      - name: Install and build web UI
         if: hashFiles('package.json') != ''
         shell: bash
         run: |
           npm install
           npm run build
-          rm -rf web
-          cp -r dist web
 
-      - name: Setup Flutter (if no package.json)
-        if: hashFiles('package.json') == '' && hashFiles('flutter/pubspec.yaml') != ''
+      - name: Build Windows CFnat.exe from Node.js SEA (when no Cargo.toml)
+        if: hashFiles('Cargo.toml') == '' && hashFiles('package.json') != ''
+        shell: bash
+        run: node scripts/build-win-exe.mjs
+
+      - name: Setup Flutter (if Cargo.toml + flutter/pubspec.yaml exist)
+        if: hashFiles('Cargo.toml') != '' && hashFiles('package.json') == '' && hashFiles('flutter/pubspec.yaml') != ''
         uses: subosito/flutter-action@v2
         with:
           channel: stable
 
-      - name: Build Flutter Web UI
-        if: hashFiles('package.json') == '' && hashFiles('flutter/pubspec.yaml') != ''
+      - name: Build Flutter Web UI (if Cargo.toml + flutter/pubspec.yaml exist)
+        if: hashFiles('Cargo.toml') != '' && hashFiles('package.json') == '' && hashFiles('flutter/pubspec.yaml') != ''
         shell: bash
         working-directory: flutter
         run: |
           flutter pub get
           flutter build web --release
 
-      - name: Install Rust toolchain
+      - name: Install Rust toolchain (if Cargo.toml exists)
+        if: hashFiles('Cargo.toml') != ''
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Rust cache
+      - name: Rust cache (if Cargo.toml exists)
+        if: hashFiles('Cargo.toml') != ''
         uses: Swatinem/rust-cache@v2
 
-      - name: Build CFnat.exe (with Web feature)
+      - name: Build Rust CFnat.exe (if Cargo.toml exists)
+        if: hashFiles('Cargo.toml') != ''
         shell: bash
         run: |
           FEATURES=""
+          if [ -d "dist" ] && [ -f "dist/index.html" ]; then
+            rm -rf web
+            cp -r dist web
+          fi
           if [ -f "web/index.html" ] && grep -q 'web' Cargo.toml; then
             FEATURES="--features web"
           elif [ -f "flutter/build/web/index.html" ] && grep -q 'flutter-web' Cargo.toml; then
@@ -66,15 +76,11 @@ jobs:
           fi
           echo "Using Cargo features: ${FEATURES:-default}"
           cargo build --release --target x86_64-pc-windows-msvc $FEATURES
-
-      - name: Collect Windows binary
-        shell: bash
-        run: |
           mkdir -p out
           cp target/x86_64-pc-windows-msvc/release/CFnat.exe out/CFnat.exe
 
       - name: Upload CFnat.exe for Windows 10
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: CFnat-win10-x64
           path: out/CFnat.exe
