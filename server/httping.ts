@@ -3,7 +3,7 @@ import https from 'node:https';
 import { performance } from 'node:perf_hooks';
 import { GLOBAL_CONFIG } from './types.ts';
 
-const PING_GAP_MS = 200;
+const PING_GAP_MS = 50;
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
@@ -23,12 +23,20 @@ export interface PingConfig {
   coloFilter: string[] | null;
 }
 
+export interface PingOptions {
+  pingTimes?: number;
+  gapMs?: number;
+  failFast?: boolean;
+  timeoutMs?: number;
+}
+
 export interface PingResultDetail {
   ip: string;
   port: number;
   delay: number;
   colo: string | null;
   successCount: number;
+  probeCount: number;
   coloMismatch: boolean;
 }
 
@@ -60,7 +68,12 @@ function singlePing(
   ip: string,
   port: number,
   config: PingConfig,
+  timeoutOverrideMs?: number,
+  signal?: AbortSignal,
 ): Promise<{ delay: number; colo: string | null } | null> {
+  if (signal?.aborted) return Promise.resolve(null);
+
+  const timeoutMs = timeoutOverrideMs ?? config.timeoutMs;
   return new Promise((resolve) => {
     let settled = false;
     const start = performance.now();
@@ -69,6 +82,7 @@ function singlePing(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       resolve(res);
     };
 
@@ -83,7 +97,7 @@ function singlePing(
         Connection: 'close',
       },
       agent: false,
-      timeout: config.timeoutMs,
+      timeout: timeoutMs,
       ...(config.scheme === 'https'
         ? {
             servername: config.host,
@@ -109,10 +123,16 @@ function singlePing(
             finish({ delay, colo });
           });
 
+    const onAbort = () => {
+      req.destroy();
+      finish(null);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     const timer = setTimeout(() => {
       req.destroy();
       finish(null);
-    }, config.timeoutMs);
+    }, timeoutMs);
 
     req.on('timeout', () => {
       req.destroy();
@@ -127,27 +147,42 @@ function singlePing(
   });
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export async function httpPingMulti(
   ip: string,
   config: PingConfig,
   signal?: AbortSignal,
+  options?: PingOptions,
 ): Promise<PingResultDetail | null> {
   const port = config.scheme === 'https' ? config.tlsPort : config.httpPort;
-  const pingTimes = GLOBAL_CONFIG.pingTimes;
+  const probeCount = options?.pingTimes ?? GLOBAL_CONFIG.pingTimes;
+  const gapMs = options?.gapMs ?? PING_GAP_MS;
+  const failFast = options?.failFast ?? false;
+  const timeoutMs = options?.timeoutMs ?? config.timeoutMs;
 
   let totalDelay = 0;
   let successCount = 0;
   let colo: string | null = null;
   let coloMismatch = false;
 
-  for (let i = 0; i < pingTimes; i++) {
+  for (let i = 0; i < probeCount; i++) {
     if (signal?.aborted || coloMismatch) break;
 
-    const res = await singlePing(ip, port, config);
+    const res = await singlePing(ip, port, config, timeoutMs, signal);
     if (signal?.aborted) return null;
 
     if (res) {
@@ -168,9 +203,11 @@ export async function httpPingMulti(
         colo = res.colo;
       }
 
-      if (!coloMismatch && i + 1 < pingTimes) {
-        await sleep(PING_GAP_MS);
+      if (!coloMismatch && i + 1 < probeCount) {
+        await sleep(gapMs, signal);
       }
+    } else if (failFast) {
+      return null;
     }
   }
 
@@ -182,6 +219,23 @@ export async function httpPingMulti(
     delay: totalDelay / successCount,
     colo,
     successCount,
+    probeCount,
     coloMismatch,
   };
+}
+
+export function httpPingFast(
+  ip: string,
+  config: PingConfig,
+  delayLimit: number,
+  signal?: AbortSignal,
+  singleProbe = false,
+): Promise<PingResultDetail | null> {
+  const fastTimeoutMs = Math.min(config.timeoutMs, Math.max(delayLimit + 350, 1000));
+  return httpPingMulti(ip, config, signal, {
+    pingTimes: singleProbe ? 1 : 2,
+    gapMs: 25,
+    failFast: true,
+    timeoutMs: fastTimeoutMs,
+  });
 }

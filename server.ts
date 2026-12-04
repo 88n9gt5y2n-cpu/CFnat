@@ -170,7 +170,15 @@ app.get('/api/stream', (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
 
+  let lastSentAt = 0;
+  let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+
   const sendUpdate = () => {
+    lastSentAt = Date.now();
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
     const payload = JSON.stringify({
       status: service.buildFullStatus(),
       config: service.getConfig(),
@@ -178,13 +186,25 @@ app.get('/api/stream', (req, res) => {
     res.write(`data: ${payload}\n\n`);
   };
 
+  const triggerUpdate = () => {
+    const elapsed = Date.now() - lastSentAt;
+    if (elapsed >= 200) {
+      sendUpdate();
+    } else if (!pendingTimer) {
+      pendingTimer = setTimeout(sendUpdate, 200 - elapsed);
+    }
+  };
+
   sendUpdate();
+  const unsubscribe = service.onStatusChange(triggerUpdate);
   const dataTimer = setInterval(sendUpdate, 1000);
   const keepAliveTimer = setInterval(() => {
     res.write(': keep-alive\n\n');
   }, 10000);
 
   req.on('close', () => {
+    unsubscribe();
+    if (pendingTimer) clearTimeout(pendingTimer);
     clearInterval(dataTimer);
     clearInterval(keepAliveTimer);
   });

@@ -6,7 +6,7 @@ import {
 } from './types.ts';
 import type { ServiceConfig, StartRequest, StatusInfo } from './types.ts';
 import { IpPool } from './ip.ts';
-import { httpPingMulti, parseTestUrl } from './httping.ts';
+import { httpPingFast, parseTestUrl } from './httping.ts';
 import type { PingConfig } from './httping.ts';
 import { LoadBalancer } from './loadbalancer.ts';
 import { ForwardServer, parseSocketAddr } from './forward.ts';
@@ -102,6 +102,20 @@ export class ServiceState {
   private instance: RunningInstance | null = null;
   private config: ServiceConfig = loadPersistedConfig();
   private resumeResolvers: Array<() => void> = [];
+  private statusListeners = new Set<() => void>();
+
+  onStatusChange(listener: () => void): () => void {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+
+  private notifyStatusChange(): void {
+    for (const listener of this.statusListeners) {
+      listener();
+    }
+  }
 
   getConfig(): ServiceConfig {
     return {
@@ -175,18 +189,20 @@ export class ServiceState {
     for (const r of resolvers) r();
   }
 
-  private waitForResume(signal: AbortSignal): Promise<void> {
+  private waitForResumeOrTimeout(signal: AbortSignal, timeoutMs: number): Promise<void> {
     if (signal.aborted) return Promise.resolve();
     return new Promise((resolve) => {
-      const onAbort = () => {
-        signal.removeEventListener('abort', onAbort);
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', done);
         resolve();
       };
-      signal.addEventListener('abort', onAbort, { once: true });
-      this.resumeResolvers.push(() => {
-        signal.removeEventListener('abort', onAbort);
-        resolve();
-      });
+      const timer = setTimeout(done, timeoutMs);
+      signal.addEventListener('abort', done, { once: true });
+      this.resumeResolvers.push(done);
     });
   }
 
@@ -258,6 +274,20 @@ export class ServiceState {
         coloFilter: cfg.colo,
       };
 
+      const cooldownUntil = new Map<string, number>();
+      const markCooldown = (ip: string, ms: number) => {
+        const now = Date.now();
+        if (cooldownUntil.size >= 2000) {
+          for (const [k, exp] of cooldownUntil) {
+            if (exp <= now) cooldownUntil.delete(k);
+          }
+          if (cooldownUntil.size >= 2000) {
+            cooldownUntil.clear();
+          }
+        }
+        cooldownUntil.set(ip, now + ms);
+      };
+
       const lb = new LoadBalancer({
         primaryTarget: cfg.ips,
         delayThreshold: cfg.delay_limit,
@@ -265,6 +295,8 @@ export class ServiceState {
         pingConfig,
         maxStickySlots: cfg.max_sticky_slots,
         onResume: () => this.notifyResume(),
+        onChange: () => this.notifyStatusChange(),
+        onIpRemoved: (ip) => markCooldown(ip, 20_000),
       });
 
       const forwardServer = new ForwardServer();
@@ -280,7 +312,7 @@ export class ServiceState {
 
       resetStartTime();
       clearLogs();
-      pushLog('INFO', '测速启动...');
+      pushLog('INFO', '极速测速启动（边扫边用、动态更新模式）...');
       pushLog('INFO', `转发服务 ${cfg.addr} (TLS:${cfg.tls_port}, HTTP:${cfg.http_port})`);
 
       const abortController = new AbortController();
@@ -293,9 +325,19 @@ export class ServiceState {
       };
       this.phase = 'running';
       savePersistedConfig(cfg);
+      this.notifyStatusChange();
 
       lb.startBackgroundTasks(abortController.signal);
-      void this.runContinuousHttping(ipPool, lb, pingConfig, cfg.delay_limit, cfg.threads, abortController.signal);
+      void this.runContinuousHttping(
+        ipPool,
+        lb,
+        pingConfig,
+        cfg.delay_limit,
+        cfg.threads,
+        cooldownUntil,
+        markCooldown,
+        abortController.signal,
+      );
 
       return { success: true, message: '服务已启动' };
     } catch (err) {
@@ -313,6 +355,8 @@ export class ServiceState {
     pingConfig: PingConfig,
     delayLimit: number,
     concurrency: number,
+    cooldownUntil: Map<string, number>,
+    markCooldown: (ip: string, ms: number) => void,
     signal: AbortSignal,
   ): Promise<void> {
     const resultCache: Array<{ ip: string; port: number; delay: number; colo: string | null }> = [];
@@ -321,7 +365,7 @@ export class ServiceState {
     const tryFillFromCache = () => {
       while (resultCache.length > 0) {
         const item = resultCache.shift()!;
-        const res = lb.tryAddBackend(item.ip, item.port, item.delay, item.colo);
+        const res = lb.tryAddBackend(item.ip, item.port, item.delay, item.colo, true);
         if (res === 'full') {
           resultCache.unshift(item);
           return;
@@ -330,45 +374,70 @@ export class ServiceState {
     };
 
     const inFlight = new Set<Promise<void>>();
+    const burstConcurrency = Math.min(Math.max(concurrency * 2, 32), 256);
+    const bgConcurrency = Math.max(2, Math.min(8, Math.floor(concurrency / 2)));
 
     while (!signal.aborted) {
       tryFillFromCache();
 
-      if (lb.shouldPause()) {
-        await this.waitForResume(signal);
-        continue;
-      }
+      const needFill = !lb.shouldPause();
+      const targetConcurrency = !lb.primaryFull()
+        ? burstConcurrency
+        : needFill
+          ? concurrency
+          : bgConcurrency;
 
-      const sweepLimit = ipPool.totalCount();
-      let consecutiveHits = 0;
+      const sweepLimit = Math.max(1, ipPool.totalCount());
+      let skippedInSweep = 0;
+      const now = Date.now();
 
-      while (inFlight.size < concurrency && !signal.aborted) {
+      while (inFlight.size < targetConcurrency && !signal.aborted) {
         const ip = ipPool.pop();
         if (!ip) break;
 
-        if (lb.contains(ip)) {
-          consecutiveHits += 1;
-          if (consecutiveHits >= sweepLimit) break;
+        const cdExp = cooldownUntil.get(ip);
+        if (cdExp !== undefined && cdExp <= now) {
+          cooldownUntil.delete(ip);
+        }
+
+        const isCooling = cdExp !== undefined && cdExp > now;
+        if (lb.contains(ip) || isCooling) {
+          skippedInSweep += 1;
+          if (skippedInSweep >= sweepLimit) break;
           continue;
         }
 
-        consecutiveHits = 0;
-        const p = httpPingMulti(ip, pingConfig, signal)
+        skippedInSweep = 0;
+        const singleProbe = !lb.primaryFull();
+        const p = httpPingFast(ip, pingConfig, delayLimit, signal, singleProbe)
           .then((res) => {
-            if (signal.aborted || !res || res.coloMismatch) return;
+            if (signal.aborted) return;
+            if (!res || res.coloMismatch) {
+              markCooldown(ip, 15_000);
+              return;
+            }
             if (res.delay <= delayLimit) {
-              const addRes = lb.tryAddBackend(res.ip, res.port, res.delay, res.colo);
-              if (addRes === 'full' && resultCache.length < maxCache) {
-                resultCache.push({
-                  ip: res.ip,
-                  port: res.port,
-                  delay: res.delay,
-                  colo: res.colo,
-                });
+              const allowUpgrade = lb.shouldPause();
+              const addRes = lb.tryAddBackend(res.ip, res.port, res.delay, res.colo, allowUpgrade);
+              if (addRes === 'full') {
+                if (!allowUpgrade && resultCache.length < maxCache) {
+                  resultCache.push({
+                    ip: res.ip,
+                    port: res.port,
+                    delay: res.delay,
+                    colo: res.colo,
+                  });
+                } else {
+                  markCooldown(ip, 10_000);
+                }
               }
+            } else {
+              markCooldown(ip, 12_000);
             }
           })
-          .catch(() => {})
+          .catch(() => {
+            markCooldown(ip, 15_000);
+          })
           .finally(() => {
             inFlight.delete(p);
           });
@@ -377,11 +446,17 @@ export class ServiceState {
       }
 
       if (inFlight.size === 0) {
-        await this.waitForResume(signal);
+        // Small pool where every IP is currently in primary/backup or cooldown: wait briefly or until resume
+        await this.waitForResumeOrTimeout(signal, needFill ? 1_000 : 2_000);
         continue;
       }
 
       await Promise.race(inFlight);
+
+      // Gentle pacing only during steady-state background optimization ("边用边扫")
+      if (!needFill && !signal.aborted && lb.shouldPause()) {
+        await this.waitForResumeOrTimeout(signal, 250);
+      }
     }
 
     await Promise.allSettled(inFlight);
@@ -404,6 +479,7 @@ export class ServiceState {
 
     await inst.forwardServer.stop();
     this.phase = 'stopped';
+    this.notifyStatusChange();
     pushLog('INFO', '服务已停止');
     return { success: true, message: '服务已停止' };
   }

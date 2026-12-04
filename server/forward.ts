@@ -39,7 +39,6 @@ function raceConnect(
     let resolved = false;
     let remaining = backends.length;
     const sockets: net.Socket[] = [];
-    const failed: Backend[] = [];
 
     const finishWinner = (backend: Backend, socket: net.Socket) => {
       if (resolved) {
@@ -47,6 +46,7 @@ function raceConnect(
         return;
       }
       resolved = true;
+      backend.recordSuccess();
       for (const s of sockets) {
         if (s !== socket) s.destroy();
       }
@@ -54,13 +54,16 @@ function raceConnect(
     };
 
     const markFail = (b: Backend) => {
-      failed.push(b);
+      lb.record(b, null, 1.0);
+      b.recordFailure();
+      if (b.consecutiveFailures() >= 2) {
+        lb.removeBackendImmediately(b, '转发连接失败');
+      } else {
+        lb.checkAndEvict(b);
+      }
       remaining -= 1;
       if (remaining === 0 && !resolved) {
         resolved = true;
-        for (const f of failed) {
-          lb.record(f, null, 1.0);
-        }
         resolve(null);
       }
     };
@@ -197,21 +200,32 @@ export class ForwardServer {
       targetPort = firstChunk[0] === 0x16 ? tlsPort : httpPort;
     }
 
-    const backends: Backend[] = [];
-    while (backends.length < 2) {
-      const b = lb.select();
-      if (!b) break;
-      if (backends.some((x) => x === b)) {
-        lb.release(b);
-        break;
+    const collectBackends = (): Backend[] => {
+      const list: Backend[] = [];
+      while (list.length < 2) {
+        const b = lb.select();
+        if (!b) break;
+        if (list.some((x) => x === b)) {
+          lb.release(b);
+          break;
+        }
+        list.push(b);
       }
-      backends.push(b);
+      return list;
+    };
+
+    let backends = collectBackends();
+    if (backends.length === 0) {
+      const ready = await lb.waitForFirstBackend(1500);
+      if (ready && !client.destroyed) {
+        backends = collectBackends();
+      }
     }
 
     if (backends.length === 0) {
       if (!this.warnedNoBackend) {
         this.warnedNoBackend = true;
-        pushLog('WARN', '有客户端连接但无可用后端');
+        pushLog('WARN', '有客户端连接但无可用后端（正在扫描中）');
       }
       client.destroy();
       return;
@@ -221,7 +235,6 @@ export class ForwardServer {
     const winner = await raceConnect(backends, targetPort, lb);
     if (!winner) {
       for (const b of backends) {
-        lb.checkAndEvict(b);
         lb.release(b);
       }
       client.destroy();
@@ -268,12 +281,12 @@ export class ForwardServer {
       const lifetime = Date.now() - connectStart;
       if (hadError && lifetime < FAST_FAIL_THRESHOLD_MS) {
         backend.recordFastFail();
-        if (backend.getFastFailCount() >= FAST_FAIL_LIMIT && lb.tryDeactivate()) {
-          pushLog('WARN', `[-] ${backend.label} 连续快速断开，移除`);
-          backend.markRemoved();
+        if (backend.getFastFailCount() >= FAST_FAIL_LIMIT) {
+          lb.removeBackendImmediately(backend, '连续快速断开');
         }
       } else if (!hadError) {
         backend.resetFastFail();
+        backend.recordSuccess();
       }
     };
 

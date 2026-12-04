@@ -8,9 +8,10 @@ type BackendStateKind = 'warming' | 'active' | 'isolated' | 'removed';
 
 const DELAY_COMPARE_THRESHOLD = 20.0;
 const LOSS_COMPARE_THRESHOLD = 0.01;
-const MAX_CONSECUTIVE_FAILURES = 3;
-const PRIMARY_CHECK_INTERVAL_MULT = 4;
+const MAX_CONSECUTIVE_FAILURES = 2;
+const PRIMARY_CHECK_INTERVAL_MULT = 2;
 const MIN_BACKUP_TARGET = 2;
+const UPGRADE_DELAY_MARGIN_MS = 20;
 
 export class Backend {
   readonly ip: string;
@@ -161,7 +162,7 @@ interface StickySlot {
   intervalMs: number;
 }
 
-export type AddResult = 'primary' | 'backup' | 'full' | 'exists';
+export type AddResult = 'primary' | 'backup' | 'upgraded' | 'full' | 'exists';
 
 export class LoadBalancer {
   private primary: Backend[] = [];
@@ -175,6 +176,7 @@ export class LoadBalancer {
   private lastExpandAt = Date.now();
   private nextHealthCheckAt = Date.now() + GLOBAL_CONFIG.healthCheckIntervalMs;
   private timers: ReturnType<typeof setInterval>[] = [];
+  private firstBackendResolvers: Array<(ready: boolean) => void> = [];
   private stopped = false;
 
   readonly delayThreshold: number;
@@ -182,6 +184,8 @@ export class LoadBalancer {
   readonly pingConfig: PingConfig;
   readonly maxStickySlots: number;
   private onResume?: () => void;
+  private onChange?: () => void;
+  private onIpRemoved?: (ip: string) => void;
 
   constructor(opts: {
     primaryTarget: number;
@@ -190,6 +194,8 @@ export class LoadBalancer {
     pingConfig: PingConfig;
     maxStickySlots: number;
     onResume?: () => void;
+    onChange?: () => void;
+    onIpRemoved?: (ip: string) => void;
   }) {
     const half = Math.ceil(opts.primaryTarget / 2);
     this.primaryTarget = opts.primaryTarget;
@@ -200,10 +206,20 @@ export class LoadBalancer {
     this.pingConfig = opts.pingConfig;
     this.maxStickySlots = opts.maxStickySlots;
     this.onResume = opts.onResume;
+    this.onChange = opts.onChange;
+    this.onIpRemoved = opts.onIpRemoved;
   }
 
   contains(ip: string): boolean {
     return this.ipSet.has(ip);
+  }
+
+  primaryCount(): number {
+    return this.primary.length;
+  }
+
+  backupCount(): number {
+    return this.backup.length;
   }
 
   primaryFull(): boolean {
@@ -218,22 +234,90 @@ export class LoadBalancer {
     return this.primaryFull() && this.backupFull();
   }
 
-  tryAddBackend(ip: string, port: number, delay: number, colo: string | null): AddResult {
+  hasSelectableBackend(): boolean {
+    return (
+      this.primary.some((b) => b.isSelectable()) ||
+      this.backup.some((b) => b.isSelectable())
+    );
+  }
+
+  waitForFirstBackend(timeoutMs: number): Promise<boolean> {
+    if (this.hasSelectableBackend()) return Promise.resolve(true);
+    if (this.stopped) return Promise.resolve(false);
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (ready: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(ready);
+      };
+      const timer = setTimeout(() => done(this.hasSelectableBackend()), timeoutMs);
+      this.firstBackendResolvers.push(done);
+    });
+  }
+
+  private notifyFirstBackend(ready: boolean): void {
+    const waiters = this.firstBackendResolvers.splice(0);
+    for (const w of waiters) w(ready);
+  }
+
+  tryAddBackend(
+    ip: string,
+    port: number,
+    delay: number,
+    colo: string | null,
+    allowUpgrade = false,
+  ): AddResult {
     if (this.ipSet.has(ip)) return 'exists';
 
     const backend = new Backend(ip, port, delay, 0, colo);
     if (this.primary.length < this.primaryTarget) {
       this.primary.push(backend);
       this.ipSet.add(ip);
+      this.ensureStickySlotsImmediate();
+      this.notifyFirstBackend(true);
+      this.onChange?.();
       pushLog('INFO', `[+] ${backend.label} ${Math.round(delay)}ms [${colo ?? ''}]`);
       return 'primary';
     }
+
     if (this.backup.length < this.backupTarget) {
       this.backup.push(backend);
       this.ipSet.add(ip);
+      this.backup.sort((a, b) => Backend.cmpEviction(b, a));
+      this.ensureStickySlotsImmediate();
+      this.notifyFirstBackend(true);
+      this.onChange?.();
       pushLog('INFO', `[+] ${backend.label} ${Math.round(delay)}ms [${colo ?? ''}] (备选)`);
       return 'backup';
     }
+
+    if (allowUpgrade && this.backup.length > 0) {
+      this.backup.sort((a, b) => Backend.cmpEviction(b, a));
+      const worstBackup = this.backup[this.backup.length - 1];
+      if (
+        worstBackup &&
+        (worstBackup.isIsolated() ||
+          worstBackup.getLossRate() > 0.05 ||
+          delay + UPGRADE_DELAY_MARGIN_MS < worstBackup.getAvgDelay())
+      ) {
+        this.backup.pop();
+        worstBackup.markRemoved();
+        this.ipSet.delete(worstBackup.ip);
+        this.backup.push(backend);
+        this.ipSet.add(ip);
+        this.backup.sort((a, b) => Backend.cmpEviction(b, a));
+        this.onChange?.();
+        pushLog(
+          'INFO',
+          `[↻] ${backend.label} ${Math.round(delay)}ms 替换较慢备选 ${worstBackup.label} (${Math.round(worstBackup.getAvgDelay())}ms)`,
+        );
+        return 'upgraded';
+      }
+    }
+
     return 'full';
   }
 
@@ -297,7 +381,17 @@ export class LoadBalancer {
   }
 
   checkAndEvict(backend: Backend): boolean {
-    if (backend.isIsolated() || backend.isRemoved()) return false;
+    if (backend.isRemoved()) return false;
+
+    if (
+      backend.consecutiveFailures() >= MAX_CONSECUTIVE_FAILURES ||
+      backend.getFastFailCount() >= MAX_CONSECUTIVE_FAILURES
+    ) {
+      this.removeBackendImmediately(backend, '连续连接失败');
+      return true;
+    }
+
+    if (backend.isIsolated()) return false;
     if (backend.getSampleCount() < GLOBAL_CONFIG.evictThreshold) return false;
 
     const avgDelay = backend.getAvgDelay();
@@ -305,6 +399,8 @@ export class LoadBalancer {
     if (avgDelay > this.delayThreshold || lossRate > this.lossThreshold) {
       if (this.tryDeactivate()) {
         backend.markIsolated();
+        this.ensureStickySlotsImmediate();
+        this.onChange?.();
         pushLog(
           'WARN',
           `[→] ${backend.label} 进入隔离状态 (延迟${Math.round(avgDelay)}ms 丢包${Math.round(lossRate * 100)}%)`,
@@ -315,12 +411,38 @@ export class LoadBalancer {
     return false;
   }
 
+  removeBackendImmediately(backend: Backend, reason: string): boolean {
+    if (backend.isRemoved()) return false;
+
+    const wasPrimary = this.primary.includes(backend);
+    backend.markRemoved();
+    this.stickySlots = this.stickySlots.filter((s) => s.backend !== backend);
+    this.primary = this.primary.filter((b) => b !== backend);
+    this.backup = this.backup.filter((b) => b !== backend);
+    this.ipSet.delete(backend.ip);
+    this.onIpRemoved?.(backend.ip);
+
+    pushLog('WARN', `[-] ${backend.label} 移除 (${reason})`);
+
+    if (wasPrimary) {
+      this.refillFromBackup();
+    }
+    this.ensureStickySlotsImmediate();
+    this.onResume?.();
+    this.onChange?.();
+    return true;
+  }
+
   tryDeactivate(): boolean {
     const selectable = this.primary.filter((b) => b.isSelectable()).length;
     if (selectable > this.minActiveTarget) return true;
 
+    this.backup.sort((a, b) => Backend.cmpEviction(b, a));
     const pos = this.backup.findIndex((b) => b.isSelectable());
-    if (pos === -1) return false;
+    if (pos === -1) {
+      // Allow isolating/deactivating if at least 1 other healthy selectable node remains in primary
+      return selectable > 1;
+    }
 
     const [replacement] = this.backup.splice(pos, 1);
     replacement.markActive();
@@ -329,7 +451,9 @@ export class LoadBalancer {
       const isoPos = this.primary.findIndex((b) => !b.isSelectable());
       if (isoPos !== -1) {
         const [evicted] = this.primary.splice(isoPos, 1);
+        evicted.markRemoved();
         this.ipSet.delete(evicted.ip);
+        this.onIpRemoved?.(evicted.ip);
       }
     }
 
@@ -340,18 +464,55 @@ export class LoadBalancer {
   }
 
   refillFromBackup(): void {
+    this.backup.sort((a, b) => Backend.cmpEviction(b, a));
     let promoted = 0;
     while (this.primary.length < this.primaryTarget && this.backup.length > 0) {
       const next = this.backup.shift();
-      if (next) {
+      if (next && !next.isRemoved()) {
+        next.markActive();
         this.primary.push(next);
         promoted += 1;
       }
     }
     if (promoted > 0) {
       pushLog('INFO', `[↑] ${promoted} 个备选提升到主队列`);
+      this.ensureStickySlotsImmediate();
+      this.onChange?.();
     }
     this.onResume?.();
+  }
+
+  private ensureStickySlotsImmediate(): void {
+    const now = Date.now();
+    this.stickySlots = this.stickySlots.filter(
+      (s) => !s.backend.isIsolated() && !s.backend.isRemoved(),
+    );
+
+    const pool = this.primary.length > 0 ? this.primary : this.backup;
+    if (pool.length === 0) return;
+
+    const usedIps = new Set(this.stickySlots.map((s) => s.backend.ip));
+    while (this.stickySlots.length < this.maxStickySlots) {
+      let best: Backend | null = null;
+      for (const b of pool) {
+        if (!b.isSelectable() || usedIps.has(b.ip)) continue;
+        if (!best || b.connections < best.connections) {
+          best = b;
+        }
+      }
+      if (!best) break;
+      usedIps.add(best.ip);
+      const intervalMs =
+        GLOBAL_CONFIG.stickyBaseIntervalMs +
+        this.stickySlots.length * GLOBAL_CONFIG.stickyIncrementIntervalMs;
+      this.stickySlots.push({
+        backend: best,
+        lastSwitchAt: now,
+        lastAccessAt: now,
+        intervalMs,
+      });
+      this.lastExpandAt = now;
+    }
   }
 
   private maintainStickySlots(): void {
@@ -386,29 +547,7 @@ export class LoadBalancer {
       }
     }
 
-    const totalConns = this.stickySlots.reduce((acc, s) => acc + s.backend.connections, 0);
-    const shouldExpand =
-      this.stickySlots.length === 0 ||
-      (this.stickySlots.length < this.maxStickySlots &&
-        (now - this.lastExpandAt >= GLOBAL_CONFIG.stickySlotExpandIntervalMs ||
-          this.stickySlots.length * this.stickySlots.length < totalConns));
-
-    if (shouldExpand) {
-      const usedSet = new Set(this.stickySlots.map((s) => s.backend.ip));
-      const b = getUnused(usedSet);
-      if (b) {
-        const intervalMs =
-          GLOBAL_CONFIG.stickyBaseIntervalMs +
-          this.stickySlots.length * GLOBAL_CONFIG.stickyIncrementIntervalMs;
-        this.stickySlots.push({
-          backend: b,
-          lastSwitchAt: now,
-          lastAccessAt: now,
-          intervalMs,
-        });
-        this.lastExpandAt = now;
-      }
-    }
+    this.ensureStickySlotsImmediate();
   }
 
   private cleanupRemoved(): void {
@@ -429,10 +568,12 @@ export class LoadBalancer {
     });
     for (const ip of removedIps) {
       this.ipSet.delete(ip);
+      this.onIpRemoved?.(ip);
     }
     if (removedIps.length > 0) {
-      pushLog('INFO', `[-] 清理 ${removedIps.length} 个失效节点`);
+      this.stickySlots = this.stickySlots.filter((s) => !s.backend.isRemoved());
       this.onResume?.();
+      this.onChange?.();
     }
   }
 
@@ -441,35 +582,33 @@ export class LoadBalancer {
     result: PingResultDetail | null,
     isPrimary: boolean,
   ): boolean {
+    if (backend.isRemoved()) return false;
+
     if (result && result.coloMismatch) {
       const reason = `数据中心[${result.colo ?? '未知'}]不匹配`;
-      if (this.tryDeactivate()) {
-        backend.markRemoved();
-        pushLog('WARN', `[-] ${backend.label} 移除 (${reason})`);
-        if (isPrimary) this.refillFromBackup();
-        return true;
-      }
-      return false;
+      backend.markRemoved();
+      pushLog('WARN', `[-] ${backend.label} 移除 (${reason})`);
+      return true;
     }
 
     if (result) {
-      const loss = (GLOBAL_CONFIG.pingTimes - result.successCount) / GLOBAL_CONFIG.pingTimes;
+      const probeCount = Math.max(1, result.probeCount);
+      const loss = (probeCount - result.successCount) / probeCount;
       backend.record(result.delay, loss);
       if (result.colo) backend.colo = result.colo;
 
-      if (backend.getSampleCount() < GLOBAL_CONFIG.sampleWindow) {
-        return false;
-      }
+      const badMetrics =
+        backend.getAvgDelay() > this.delayThreshold ||
+        backend.getLossRate() > this.lossThreshold;
 
-      if (backend.getAvgDelay() > this.delayThreshold || backend.getLossRate() > this.lossThreshold) {
+      if (badMetrics && backend.getSampleCount() >= GLOBAL_CONFIG.evictThreshold) {
         if (backend.isIsolated() || !isPrimary) {
-          if (this.tryDeactivate()) {
-            backend.markRemoved();
-            pushLog('WARN', `[-] ${backend.label} 移除 (隔离后仍不达标)`);
-            if (isPrimary) this.refillFromBackup();
-            return true;
-          }
-          return false;
+          backend.markRemoved();
+          pushLog(
+            'WARN',
+            `[-] ${backend.label} 移除 (延迟${Math.round(backend.getAvgDelay())}ms 丢包${Math.round(backend.getLossRate() * 100)}%)`,
+          );
+          return true;
         }
         if (this.tryDeactivate()) {
           backend.markIsolated();
@@ -477,43 +616,37 @@ export class LoadBalancer {
             'WARN',
             `[→] ${backend.label} 隔离 (延迟${Math.round(backend.getAvgDelay())}ms 丢包${Math.round(backend.getLossRate() * 100)}%)`,
           );
-          return true;
         }
         return false;
       }
 
-      backend.recordSuccess();
-      if (backend.isIsolated()) {
-        backend.markActive();
-        pushLog('INFO', `[←] ${backend.label} 恢复正常`);
+      if (!badMetrics) {
+        backend.recordSuccess();
+        if (backend.isIsolated()) {
+          backend.markActive();
+          pushLog('INFO', `[←] ${backend.label} 恢复正常`);
+        }
       }
       return false;
     }
 
+    // Health check failed completely (all probes failed)
     backend.record(null, 1.0);
     backend.recordFailure();
-    const overLimit =
-      backend.getLossRate() > this.lossThreshold ||
-      backend.consecutiveFailures() >= MAX_CONSECUTIVE_FAILURES;
 
-    if (backend.getSampleCount() >= GLOBAL_CONFIG.sampleWindow && overLimit) {
-      if (backend.isIsolated() || !isPrimary) {
-        if (this.tryDeactivate()) {
-          backend.markRemoved();
-          pushLog('WARN', `[-] ${backend.label} 移除 (无响应)`);
-          if (isPrimary) this.refillFromBackup();
-          return true;
-        }
-        return false;
-      }
-      if (this.tryDeactivate()) {
-        backend.markIsolated();
-        pushLog(
-          'WARN',
-          `[→] ${backend.label} 隔离 (延迟${Math.round(backend.getAvgDelay())}ms 丢包${Math.round(backend.getLossRate() * 100)}%)`,
-        );
-        return true;
-      }
+    if (!isPrimary || backend.isIsolated() || backend.consecutiveFailures() >= MAX_CONSECUTIVE_FAILURES) {
+      backend.markRemoved();
+      pushLog('WARN', `[-] ${backend.label} 移除 (无响应)`);
+      return true;
+    }
+
+    // First failure on an active primary node: isolate immediately if possible so traffic switches away
+    if (this.tryDeactivate()) {
+      backend.markIsolated();
+      pushLog(
+        'WARN',
+        `[→] ${backend.label} 探测失败，隔离观察 (丢包${Math.round(backend.getLossRate() * 100)}%)`,
+      );
     }
     return false;
   }
@@ -542,7 +675,11 @@ export class LoadBalancer {
       while (idx < targets.length && !this.stopped && !signal.aborted) {
         const backend = targets[idx++];
         if (backend.isRemoved()) continue;
-        const result = await httpPingMulti(backend.ip, this.pingConfig, signal);
+        const result = await httpPingMulti(backend.ip, this.pingConfig, signal, {
+          pingTimes: GLOBAL_CONFIG.pingTimes,
+          gapMs: 40,
+          failFast: false,
+        });
         if (this.stopped || signal.aborted) return;
         if (this.handleHealthCheckResult(backend, result, isPrimary)) {
           removedCount += 1;
@@ -557,15 +694,20 @@ export class LoadBalancer {
 
     this.cleanupRemoved();
     if (removedCount > 0) {
-      pushLog('INFO', `[${isPrimary ? '主队列' : '备选'}] 检查完成，移除 ${removedCount} 个`);
+      pushLog('INFO', `[${isPrimary ? '主队列' : '备选'}] 检查完成，移除 ${removedCount} 个失效节点`);
     }
 
     if (isPrimary) {
       this.refillFromBackup();
     } else {
       this.backup.sort((a, b) => Backend.cmpEviction(b, a));
+      if (this.primary.length < this.primaryTarget) {
+        this.refillFromBackup();
+      }
       this.nextHealthCheckAt = Date.now() + GLOBAL_CONFIG.healthCheckIntervalMs;
     }
+    this.maintainStickySlots();
+    this.onChange?.();
   }
 
   startBackgroundTasks(signal: AbortSignal): void {
@@ -591,6 +733,7 @@ export class LoadBalancer {
     this.stopped = true;
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
+    this.notifyFirstBackend(false);
   }
 
   toStatusInfo(startTimeMs: number): StatusInfo {
