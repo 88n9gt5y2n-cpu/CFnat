@@ -5,6 +5,11 @@ import type { NextFunction, Request, Response } from 'express';
 import { ServiceState } from './server/service.ts';
 import type { StartRequest } from './server/types.ts';
 import { clearLogs, getLogs } from './server/log.ts';
+import {
+  testWebsiteThroughIp,
+  validatePublicIp,
+  validatePublicSiteUrl,
+} from './server/site_test.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -67,6 +72,77 @@ app.get('/api/logs', (_req, res) => {
 app.post('/api/logs/clear', (_req, res) => {
   clearLogs();
   res.json({ success: true, message: '日志已清空' });
+});
+
+app.post('/api/site-test', async (req, res) => {
+  const { url, ip } = (req.body ?? {}) as { url?: string; ip?: string };
+  const urlCheck = validatePublicSiteUrl(url ?? '');
+  if (!urlCheck.ok) {
+    res.json({ success: false, message: urlCheck.error });
+    return;
+  }
+
+  let targetIp = typeof ip === 'string' ? ip.trim() : '';
+  if (targetIp) {
+    if (!validatePublicIp(targetIp)) {
+      res.json({ success: false, message: '指定的目标 IP 无效或为保留地址' });
+      return;
+    }
+  } else {
+    const status = service.buildFullStatus();
+    targetIp =
+      status.primary_ips[0]?.ip ?? status.backup_ips[0]?.ip ?? '';
+    if (!targetIp) {
+      res.json({
+        success: false,
+        message: '暂无可用的优选 IP，请先启动服务或手动指定测试 IP',
+      });
+      return;
+    }
+  }
+
+  const cfg = service.getConfig();
+  const portOverride =
+    urlCheck.parsed.protocol === 'https:' ? cfg.tls_port : cfg.http_port;
+  const result = await testWebsiteThroughIp(
+    urlCheck.parsed,
+    targetIp,
+    portOverride,
+  );
+  res.json({ success: result.success, result, message: result.error });
+});
+
+app.post('/api/site-batch', async (req, res) => {
+  const { url } = (req.body ?? {}) as { url?: string };
+  const urlCheck = validatePublicSiteUrl(url ?? '');
+  if (!urlCheck.ok) {
+    res.json({ success: false, message: urlCheck.error });
+    return;
+  }
+
+  const status = service.buildFullStatus();
+  const ips = status.primary_ips.slice(0, 10).map((item) => item.ip);
+  if (ips.length === 0) {
+    res.json({
+      success: false,
+      message: '主队列暂无可用 IP，请先启动服务并等待优选完成',
+    });
+    return;
+  }
+
+  const cfg = service.getConfig();
+  const portOverride =
+    urlCheck.parsed.protocol === 'https:' ? cfg.tls_port : cfg.http_port;
+  const results = await Promise.all(
+    ips.map((targetIp) =>
+      testWebsiteThroughIp(urlCheck.parsed, targetIp, portOverride),
+    ),
+  );
+  results.sort((a, b) => {
+    if (a.success !== b.success) return a.success ? -1 : 1;
+    return (a.latencyMs ?? Infinity) - (b.latencyMs ?? Infinity);
+  });
+  res.json({ success: true, results });
 });
 
 app.get('/api/stream', (req, res) => {

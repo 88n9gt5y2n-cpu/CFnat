@@ -1,7 +1,8 @@
-import React from 'react';
-import { CloudOff, PlayCircle, Zap } from 'lucide-react';
+import React, { useState } from 'react';
+import { CloudOff, Globe, List, PlayCircle, Zap } from 'lucide-react';
 import type { CfnatServiceHook } from '../hooks/useCfnatService';
 import type { IpInfo } from '../types';
+import { WebsitePanel } from './WebsitePanel';
 
 interface InfoPanelProps {
   service: CfnatServiceHook;
@@ -118,6 +119,7 @@ const IpListCard: React.FC<IpListCardProps> = ({ title, ips, color, stickySet })
 
 export const InfoPanel: React.FC<InfoPanelProps> = ({ service, forceVertical = false }) => {
   const { status, connected } = service;
+  const [viewMode, setViewMode] = useState<'lists' | 'website'>('lists');
 
   if (!connected) {
     return (
@@ -137,37 +139,67 @@ export const InfoPanel: React.FC<InfoPanelProps> = ({ service, forceVertical = f
     );
   }
 
-  if (!status.running) {
-    return (
-      <div className="flex h-full flex-col items-center justify-center p-6 text-[#9E9E9E]">
-        <PlayCircle className="h-16 w-16 stroke-[1.5]" />
-        <div className="mt-4 text-[16px]">等待启动</div>
-        <div className="mt-2 text-[12px]">点击"启动"来运行</div>
-      </div>
-    );
-  }
-
   const stickySet = new Set(status.sticky_ips);
 
   return (
-    <div className="h-full overflow-hidden p-3">
-      <div
-        className={`flex h-full gap-2.5 ${
-          forceVertical ? 'flex-col' : 'flex-col xl:flex-row'
-        }`}
-      >
-        <IpListCard
-          title="负载均衡"
-          ips={status.primary_ips}
-          color="ok"
-          stickySet={stickySet}
-        />
-        <IpListCard
-          title="备选列表"
-          ips={status.backup_ips}
-          color="info"
-          stickySet={stickySet}
-        />
+    <div className="flex h-full flex-col overflow-hidden p-3">
+      {/* 视图切换栏 */}
+      <div className="mb-2.5 flex shrink-0 items-center gap-2 border-b border-[#2A2F3A] pb-2">
+        <button
+          type="button"
+          onClick={() => setViewMode('lists')}
+          className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors cursor-pointer ${
+            viewMode === 'lists'
+              ? 'bg-[#161B22] text-[#E0E0E0] border border-[#2A2F3A]'
+              : 'text-[#9E9E9E] hover:text-[#E0E0E0]'
+          }`}
+        >
+          <List className="h-4 w-4" />
+          <span>节点列表</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setViewMode('website')}
+          className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors cursor-pointer ${
+            viewMode === 'website'
+              ? 'bg-[#161B22] text-[#42A5F5] border border-[#2A2F3A]'
+              : 'text-[#9E9E9E] hover:text-[#E0E0E0]'
+          }`}
+        >
+          <Globe className="h-4 w-4" />
+          <span>网站测试</span>
+        </button>
+      </div>
+
+      <div className="flex-1 overflow-hidden">
+        {viewMode === 'website' ? (
+          <WebsitePanel service={service} />
+        ) : !status.running ? (
+          <div className="flex h-full flex-col items-center justify-center p-6 text-[#9E9E9E]">
+            <PlayCircle className="h-16 w-16 stroke-[1.5]" />
+            <div className="mt-4 text-[16px]">等待启动</div>
+            <div className="mt-2 text-[12px]">点击"启动"来运行</div>
+          </div>
+        ) : (
+          <div
+            className={`flex h-full gap-2.5 ${
+              forceVertical ? 'flex-col' : 'flex-col xl:flex-row'
+            }`}
+          >
+            <IpListCard
+              title="负载均衡"
+              ips={status.primary_ips}
+              color="ok"
+              stickySet={stickySet}
+            />
+            <IpListCard
+              title="备选列表"
+              ips={status.backup_ips}
+              color="info"
+              stickySet={stickySet}
+            />
+          </div>
+        )}
       </div>
     </div>
   );
