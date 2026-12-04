@@ -1,0 +1,410 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  DEFAULT_SERVICE_CONFIG,
+  GLOBAL_CONFIG,
+} from './types.ts';
+import type { ServiceConfig, StartRequest, StatusInfo } from './types.ts';
+import { IpPool } from './ip.ts';
+import { httpPingMulti, parseTestUrl } from './httping.ts';
+import type { PingConfig } from './httping.ts';
+import { LoadBalancer } from './loadbalancer.ts';
+import { ForwardServer, parseSocketAddr } from './forward.ts';
+import { clearLogs, pushLog, resetStartTime } from './log.ts';
+
+const CONFIG_FILE_PATH = path.join(process.cwd(), '.cfnat-config.json');
+
+function loadPersistedConfig(): ServiceConfig {
+  try {
+    if (!fs.existsSync(CONFIG_FILE_PATH)) return { ...DEFAULT_SERVICE_CONFIG };
+    const raw = fs.readFileSync(CONFIG_FILE_PATH, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<ServiceConfig>;
+    return {
+      ip_file: typeof parsed.ip_file === 'string' ? parsed.ip_file : DEFAULT_SERVICE_CONFIG.ip_file,
+      http: typeof parsed.http === 'string' ? parsed.http : DEFAULT_SERVICE_CONFIG.http,
+      delay_limit:
+        typeof parsed.delay_limit === 'number'
+          ? clamp(Math.round(parsed.delay_limit), 1, 2000)
+          : DEFAULT_SERVICE_CONFIG.delay_limit,
+      tlr:
+        typeof parsed.tlr === 'number'
+          ? clamp(parsed.tlr, 0.0, 1.0)
+          : DEFAULT_SERVICE_CONFIG.tlr,
+      ips:
+        typeof parsed.ips === 'number'
+          ? clamp(Math.round(parsed.ips), 1, 128)
+          : DEFAULT_SERVICE_CONFIG.ips,
+      threads:
+        typeof parsed.threads === 'number'
+          ? clamp(Math.round(parsed.threads), 1, 1024)
+          : DEFAULT_SERVICE_CONFIG.threads,
+      tls_port:
+        typeof parsed.tls_port === 'number'
+          ? Math.round(parsed.tls_port)
+          : DEFAULT_SERVICE_CONFIG.tls_port,
+      http_port:
+        typeof parsed.http_port === 'number'
+          ? Math.round(parsed.http_port)
+          : DEFAULT_SERVICE_CONFIG.http_port,
+      colo: Array.isArray(parsed.colo)
+        ? parsed.colo.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+        : null,
+      addr: typeof parsed.addr === 'string' ? parsed.addr : DEFAULT_SERVICE_CONFIG.addr,
+      max_sticky_slots:
+        typeof parsed.max_sticky_slots === 'number'
+          ? clamp(Math.round(parsed.max_sticky_slots), 1, 32)
+          : DEFAULT_SERVICE_CONFIG.max_sticky_slots,
+    };
+  } catch {
+    return { ...DEFAULT_SERVICE_CONFIG };
+  }
+}
+
+function savePersistedConfig(cfg: ServiceConfig): void {
+  try {
+    fs.writeFileSync(CONFIG_FILE_PATH, JSON.stringify(cfg, null, 2), 'utf-8');
+  } catch {
+    // ignore write errors
+  }
+}
+
+type ServicePhase = 'stopped' | 'starting' | 'running' | 'stopping';
+
+interface RunningInstance {
+  abortController: AbortController;
+  lb: LoadBalancer;
+  forwardServer: ForwardServer;
+  startTimeMs: number;
+}
+
+function clamp(val: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, val));
+}
+
+function emptyStatus(): StatusInfo {
+  return {
+    running: false,
+    uptime_secs: 0,
+    health_check_interval: Math.floor(GLOBAL_CONFIG.healthCheckIntervalMs / 1000),
+    next_health_check: 0,
+    primary_count: 0,
+    primary_target: 0,
+    backup_count: 0,
+    backup_target: 0,
+    primary_ips: [],
+    backup_ips: [],
+    sticky_ips: [],
+  };
+}
+
+export class ServiceState {
+  private phase: ServicePhase = 'stopped';
+  private instance: RunningInstance | null = null;
+  private config: ServiceConfig = loadPersistedConfig();
+  private resumeResolvers: Array<() => void> = [];
+
+  getConfig(): ServiceConfig {
+    return {
+      ...this.config,
+      colo: this.config.colo ? [...this.config.colo] : null,
+    };
+  }
+
+  applyOverrides(req: StartRequest): void {
+    if (typeof req.ip_file === 'string') this.config.ip_file = req.ip_file;
+    if (typeof req.http === 'string') this.config.http = req.http;
+    if (typeof req.delay_limit === 'number' && Number.isFinite(req.delay_limit)) {
+      this.config.delay_limit = clamp(Math.round(req.delay_limit), 1, 2000);
+    }
+    if (typeof req.tlr === 'number' && Number.isFinite(req.tlr)) {
+      this.config.tlr = clamp(req.tlr, 0.0, 1.0);
+    }
+    if (typeof req.ips === 'number' && Number.isFinite(req.ips)) {
+      this.config.ips = clamp(Math.round(req.ips), 1, 128);
+    }
+    if (typeof req.threads === 'number' && Number.isFinite(req.threads)) {
+      this.config.threads = clamp(Math.round(req.threads), 1, 1024);
+    }
+    if (typeof req.tls_port === 'number' && Number.isFinite(req.tls_port)) {
+      this.config.tls_port = Math.round(req.tls_port);
+    }
+    if (typeof req.http_port === 'number' && Number.isFinite(req.http_port)) {
+      this.config.http_port = Math.round(req.http_port);
+    }
+    if (req.colo !== undefined) {
+      if (Array.isArray(req.colo)) {
+        const cleaned = req.colo.map((c) => c.trim()).filter(Boolean);
+        this.config.colo = cleaned.length > 0 ? cleaned : null;
+      } else {
+        this.config.colo = null;
+      }
+    } else if (!('colo' in req)) {
+      // keep existing if omitted; if explicitly empty array passed, handled above
+    }
+    if (typeof req.addr === 'string') this.config.addr = req.addr;
+    if (typeof req.max_sticky_slots === 'number' && Number.isFinite(req.max_sticky_slots)) {
+      this.config.max_sticky_slots = clamp(Math.round(req.max_sticky_slots), 1, 32);
+    }
+  }
+
+  private validateConfig(cfg: ServiceConfig): string | null {
+    if (cfg.tls_port < 1 || cfg.tls_port > 65535 || cfg.http_port < 1 || cfg.http_port > 65535) {
+      return `端口必须为 1..=65535（tls_port=${cfg.tls_port}, http_port=${cfg.http_port}）`;
+    }
+    if (!parseTestUrl(cfg.http)) {
+      return `测速地址无效（需包含 scheme 与 host）: ${cfg.http}`;
+    }
+    if (!parseSocketAddr(cfg.addr)) {
+      return `本地服务地址无效: ${cfg.addr}`;
+    }
+    return null;
+  }
+
+  buildFullStatus(): StatusInfo {
+    if (this.phase !== 'running' || !this.instance) {
+      return emptyStatus();
+    }
+    if (this.instance.forwardServer.fault !== null) {
+      return emptyStatus();
+    }
+    return this.instance.lb.toStatusInfo(this.instance.startTimeMs);
+  }
+
+  private notifyResume(): void {
+    const resolvers = this.resumeResolvers.splice(0);
+    for (const r of resolvers) r();
+  }
+
+  private waitForResume(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      this.resumeResolvers.push(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      });
+    });
+  }
+
+  async startWithIps(req: StartRequest): Promise<{ success: boolean; message: string }> {
+    if (this.phase === 'starting') return { success: false, message: '服务正在启动' };
+    if (this.phase === 'running') return { success: false, message: '服务已在运行' };
+    if (this.phase === 'stopping') return { success: false, message: '服务正在停止' };
+
+    this.phase = 'starting';
+    try {
+      // Allow clearing colo when user clears the input and sends colo: []
+      this.applyOverrides(req);
+      const cfg = this.getConfig();
+      const validationErr = this.validateConfig(cfg);
+      if (validationErr) {
+        this.phase = 'stopped';
+        return { success: false, message: validationErr };
+      }
+
+      const allIps: string[] = [];
+      const ipFile = req.ip_file?.trim();
+      if (ipFile) {
+        try {
+          if (fs.existsSync(ipFile) && fs.statSync(ipFile).isFile()) {
+            const content = fs.readFileSync(ipFile, 'utf-8');
+            for (const line of content.split(/\r?\n/)) {
+              const trimmed = line.trim();
+              if (trimmed) allIps.push(trimmed);
+            }
+          }
+        } catch (err) {
+          pushLog('WARN', `IP 文件打开失败: ${ipFile} (${err instanceof Error ? err.message : String(err)})`);
+        }
+      }
+
+      if (Array.isArray(req.ip_content) && req.ip_content.length > 0) {
+        for (const line of req.ip_content) {
+          const trimmed = line.trim();
+          if (trimmed) allIps.push(trimmed);
+        }
+      }
+
+      let ipPool = new IpPool(allIps);
+      if (ipPool.totalCount() === 0) {
+        if (ipFile && !req.ip_content?.length) {
+          // Fallback: if user didn't upload file bytes and file doesn't exist on disk, check default cfg.ip_file only when ip_file wasn't explicitly set
+          this.phase = 'stopped';
+          return { success: false, message: `IP 文件 ${ipFile} 未提供有效 IP` };
+        }
+        if (req.ip_content && req.ip_content.length > 0) {
+          this.phase = 'stopped';
+          return { success: false, message: '填入的 IP 中没有有效条目' };
+        }
+        ipPool = IpPool.fromFile(cfg.ip_file);
+        if (ipPool.totalCount() === 0) {
+          this.phase = 'stopped';
+          return { success: false, message: '未找到有效的 IP（请上传测速文件或展开手动输入 IP/CIDR）' };
+        }
+      }
+
+      const parsedUrl = parseTestUrl(cfg.http)!;
+      const pingConfig: PingConfig = {
+        tlsPort: cfg.tls_port,
+        httpPort: cfg.http_port,
+        host: parsedUrl.host,
+        scheme: parsedUrl.scheme,
+        path: parsedUrl.path,
+        timeoutMs: GLOBAL_CONFIG.requestTimeoutMs,
+        coloFilter: cfg.colo,
+      };
+
+      const lb = new LoadBalancer({
+        primaryTarget: cfg.ips,
+        delayThreshold: cfg.delay_limit,
+        lossThreshold: cfg.tlr,
+        pingConfig,
+        maxStickySlots: cfg.max_sticky_slots,
+        onResume: () => this.notifyResume(),
+      });
+
+      const forwardServer = new ForwardServer();
+      try {
+        await forwardServer.start(cfg.addr, lb, cfg.tls_port, cfg.http_port);
+      } catch (err) {
+        this.phase = 'stopped';
+        return {
+          success: false,
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
+
+      resetStartTime();
+      clearLogs();
+      pushLog('INFO', '测速启动...');
+      pushLog('INFO', `转发服务 ${cfg.addr} (TLS:${cfg.tls_port}, HTTP:${cfg.http_port})`);
+
+      const abortController = new AbortController();
+      const startTimeMs = Date.now();
+      this.instance = {
+        abortController,
+        lb,
+        forwardServer,
+        startTimeMs,
+      };
+      this.phase = 'running';
+      savePersistedConfig(cfg);
+
+      lb.startBackgroundTasks(abortController.signal);
+      void this.runContinuousHttping(ipPool, lb, pingConfig, cfg.delay_limit, cfg.threads, abortController.signal);
+
+      return { success: true, message: '服务已启动' };
+    } catch (err) {
+      this.phase = 'stopped';
+      return {
+        success: false,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  private async runContinuousHttping(
+    ipPool: IpPool,
+    lb: LoadBalancer,
+    pingConfig: PingConfig,
+    delayLimit: number,
+    concurrency: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const resultCache: Array<{ ip: string; port: number; delay: number; colo: string | null }> = [];
+    const maxCache = 50;
+
+    const tryFillFromCache = () => {
+      while (resultCache.length > 0) {
+        const item = resultCache.shift()!;
+        const res = lb.tryAddBackend(item.ip, item.port, item.delay, item.colo);
+        if (res === 'full') {
+          resultCache.unshift(item);
+          return;
+        }
+      }
+    };
+
+    const inFlight = new Set<Promise<void>>();
+
+    while (!signal.aborted) {
+      tryFillFromCache();
+
+      if (lb.shouldPause()) {
+        await this.waitForResume(signal);
+        continue;
+      }
+
+      const sweepLimit = ipPool.totalCount();
+      let consecutiveHits = 0;
+
+      while (inFlight.size < concurrency && !signal.aborted) {
+        const ip = ipPool.pop();
+        if (!ip) break;
+
+        if (lb.contains(ip)) {
+          consecutiveHits += 1;
+          if (consecutiveHits >= sweepLimit) break;
+          continue;
+        }
+
+        consecutiveHits = 0;
+        const p = httpPingMulti(ip, pingConfig, signal)
+          .then((res) => {
+            if (signal.aborted || !res || res.coloMismatch) return;
+            if (res.delay <= delayLimit) {
+              const addRes = lb.tryAddBackend(res.ip, res.port, res.delay, res.colo);
+              if (addRes === 'full' && resultCache.length < maxCache) {
+                resultCache.push({
+                  ip: res.ip,
+                  port: res.port,
+                  delay: res.delay,
+                  colo: res.colo,
+                });
+              }
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            inFlight.delete(p);
+          });
+
+        inFlight.add(p);
+      }
+
+      if (inFlight.size === 0) {
+        await this.waitForResume(signal);
+        continue;
+      }
+
+      await Promise.race(inFlight);
+    }
+
+    await Promise.allSettled(inFlight);
+  }
+
+  async stop(): Promise<{ success: boolean; message: string }> {
+    if (this.phase === 'stopping') return { success: false, message: '服务正在停止' };
+    if (this.phase === 'starting') return { success: false, message: '服务正在启动' };
+    if (this.phase !== 'running' || !this.instance) {
+      return { success: false, message: '服务未运行' };
+    }
+
+    const inst = this.instance;
+    this.phase = 'stopping';
+    this.instance = null;
+
+    inst.abortController.abort();
+    inst.lb.stop();
+    this.notifyResume();
+
+    await inst.forwardServer.stop();
+    this.phase = 'stopped';
+    pushLog('INFO', '服务已停止');
+    return { success: true, message: '服务已停止' };
+  }
+}
