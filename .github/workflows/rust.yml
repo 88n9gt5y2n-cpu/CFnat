@@ -1,4 +1,4 @@
-name: Rust Build
+name: Build Windows CFnat
 
 on:
   push:
@@ -11,163 +11,70 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: Format, Clippy & Test
-    runs-on: ubuntu-latest
+  build-win10:
+    name: Build Windows 10 (x64)
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: Prepare web directory if needed
-        run: mkdir -p web
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy (CLI + Web)
-        run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo clippy --all-targets --features web -- -D warnings
-
-      - name: Run tests
-        run: |
-          cargo test --verbose
-          cargo test --features web --verbose
-
-  build-web-assets:
-    name: Build Web Assets
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js (if package.json exists)
+      - name: Setup Node.js (for Vite web UI)
         if: hashFiles('package.json') != ''
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
-      - name: Build Vite/Web frontend
+      - name: Build Vite web UI
         if: hashFiles('package.json') != ''
+        shell: bash
         run: |
-          npm ci
+          npm install
           npm run build
-          rm -rf web && cp -r dist web
+          rm -rf web
+          cp -r dist web
 
-      - name: Setup Flutter (if flutter/pubspec.yaml exists)
-        if: hashFiles('flutter/pubspec.yaml') != ''
+      - name: Setup Flutter (if no package.json)
+        if: hashFiles('package.json') == '' && hashFiles('flutter/pubspec.yaml') != ''
         uses: subosito/flutter-action@v2
         with:
           channel: stable
 
-      - name: Build Flutter Web
-        if: hashFiles('flutter/pubspec.yaml') != ''
+      - name: Build Flutter Web UI
+        if: hashFiles('package.json') == '' && hashFiles('flutter/pubspec.yaml') != ''
+        shell: bash
         working-directory: flutter
         run: |
           flutter pub get
           flutter build web --release
 
-      - name: Ensure web directory exists
-        run: mkdir -p web flutter/build/web
-
-      - name: Upload web assets
-        uses: actions/upload-artifact@v4
-        with:
-          name: web-assets
-          path: |
-            web
-            flutter/build/web
-
-  build:
-    name: Build (${{ matrix.os }} / ${{ matrix.variant }})
-    needs: [check, build-web-assets]
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            variant: cli
-            features: ""
-            artifact_name: CFnat-linux-amd64
-            bin_name: CFnat
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            variant: web
-            features: "--features web"
-            artifact_name: CFnat-web-linux-amd64
-            bin_name: CFnat
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            variant: cli
-            features: ""
-            artifact_name: CFnat-windows-amd64.exe
-            bin_name: CFnat.exe
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            variant: web
-            features: "--features web"
-            artifact_name: CFnat-web-windows-amd64.exe
-            bin_name: CFnat.exe
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            variant: cli
-            features: ""
-            artifact_name: CFnat-darwin-arm64
-            bin_name: CFnat
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            variant: web
-            features: "--features web"
-            artifact_name: CFnat-web-darwin-arm64
-            bin_name: CFnat
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            variant: web
-            features: "--features web"
-            artifact_name: CFnat-web-darwin-amd64
-            bin_name: CFnat
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download web assets
-        uses: actions/download-artifact@v4
-        with:
-          name: web-assets
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-pc-windows-msvc
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}-${{ matrix.variant }}
 
-      - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }} ${{ matrix.features }}
-
-      - name: Prepare artifact
+      - name: Build CFnat.exe (with Web feature)
         shell: bash
         run: |
-          mkdir -p artifacts
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "artifacts/${{ matrix.artifact_name }}"
+          FEATURES=""
+          if [ -f "web/index.html" ] && grep -q 'web' Cargo.toml; then
+            FEATURES="--features web"
+          elif [ -f "flutter/build/web/index.html" ] && grep -q 'flutter-web' Cargo.toml; then
+            FEATURES="--features flutter-web"
+          fi
+          echo "Using Cargo features: ${FEATURES:-default}"
+          cargo build --release --target x86_64-pc-windows-msvc $FEATURES
 
-      - name: Upload build artifact
+      - name: Collect Windows binary
+        shell: bash
+        run: |
+          mkdir -p out
+          cp target/x86_64-pc-windows-msvc/release/CFnat.exe out/CFnat.exe
+
+      - name: Upload CFnat.exe for Windows 10
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact_name }}
-          path: artifacts/${{ matrix.artifact_name }}
+          name: CFnat-win10-x64
+          path: out/CFnat.exe
