@@ -80,6 +80,14 @@ app.post('/api/stop', async (_req, res) => {
   res.json(result);
 });
 
+app.post('/api/scan/pause', (_req, res) => {
+  res.json(service.setScanPaused(true));
+});
+
+app.post('/api/scan/resume', (_req, res) => {
+  res.json(service.setScanPaused(false));
+});
+
 app.get('/api/health', (_req, res) => {
   res.json({ success: true, message: '服务运行正常' });
 });

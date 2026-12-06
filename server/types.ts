@@ -8,6 +8,7 @@ export interface IpInfo {
 
 export interface StatusInfo {
   running: boolean;
+  scan_paused: boolean;
   uptime_secs: number;
   health_check_interval: number;
   next_health_check: number;

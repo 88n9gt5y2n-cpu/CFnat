@@ -849,11 +849,12 @@ export class LoadBalancer {
     this.notifyFirstBackend(false);
   }
 
-  toStatusInfo(startTimeMs: number): StatusInfo {
+  toStatusInfo(startTimeMs: number, scanPaused = false): StatusInfo {
     const now = Date.now();
     const nextCheck = Math.max(0, Math.floor((this.nextHealthCheckAt - now) / 1000));
     return {
       running: true,
+      scan_paused: scanPaused,
       uptime_secs: Math.max(0, Math.floor((now - startTimeMs) / 1000)),
       health_check_interval: Math.floor(GLOBAL_CONFIG.healthCheckIntervalMs / 1000),
       next_health_check: nextCheck,

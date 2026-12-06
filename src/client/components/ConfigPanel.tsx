@@ -6,6 +6,7 @@ import {
   Cloud,
   FileText,
   FolderOpen,
+  Pause,
   PauseCircle,
   Pencil,
   Pin,
@@ -173,7 +174,7 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({
   compact = false,
   onNotify,
 }) => {
-  const { status, config, logs, connected, isRunning } = service;
+  const { status, config, logs, connected, isRunning, isScanPaused } = service;
 
   const initialSavedRef = useRef<SavedFormState | null | undefined>(undefined);
   if (initialSavedRef.current === undefined) {
@@ -334,6 +335,18 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({
       onNotify('停止成功');
     } else {
       onNotify(res.error ? `停止失败：${res.error}` : '停止失败');
+    }
+  };
+
+  const handleToggleScanPause = async () => {
+    if (actionInProgress) return;
+    setActionInProgress(true);
+    const res = await service.toggleScanPause();
+    setActionInProgress(false);
+    if (res.ok) {
+      onNotify(res.paused ? '已暂停优选 IP 扫描' : '已恢复优选 IP 扫描');
+    } else {
+      onNotify(res.error ? `操作失败：${res.error}` : '操作失败');
     }
   };
 
@@ -506,19 +519,36 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({
               等待连接...
             </div>
           ) : isRunning ? (
-            <button
-              type="button"
-              disabled={actionInProgress}
-              onClick={handleStop}
-              className="flex w-full items-center justify-center gap-2 rounded-full bg-[#D32F2F] py-2.5 text-[14px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-60 cursor-pointer"
-            >
-              {actionInProgress ? (
-                <span className="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
-              ) : (
-                <Square className="h-4 w-4 fill-current" />
-              )}
-              <span>{actionInProgress ? '停止中...' : '停止'}</span>
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={actionInProgress}
+                onClick={handleToggleScanPause}
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-full py-2.5 text-[13px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-60 cursor-pointer ${
+                  isScanPaused ? 'bg-[#1976D2]' : 'bg-[#ED6C02]'
+                }`}
+              >
+                {isScanPaused ? (
+                  <Play className="h-4 w-4 fill-current" />
+                ) : (
+                  <Pause className="h-4 w-4 fill-current" />
+                )}
+                <span>{isScanPaused ? '继续优选' : '暂停优选'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={actionInProgress}
+                onClick={handleStop}
+                className="flex flex-1 items-center justify-center gap-1.5 rounded-full bg-[#D32F2F] py-2.5 text-[13px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-60 cursor-pointer"
+              >
+                {actionInProgress ? (
+                  <span className="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                ) : (
+                  <Square className="h-4 w-4 fill-current" />
+                )}
+                <span>{actionInProgress ? '停止中...' : '停止'}</span>
+              </button>
+            </div>
           ) : (
             <button
               type="button"
@@ -539,9 +569,20 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({
         {/* 状态卡片 */}
         <div className="overflow-hidden rounded-xl border border-[#2A2F3A] bg-[#161B22]">
           {isRunning ? (
-            <div className="flex items-center justify-center gap-1.5 border-b border-[#388E3C] bg-[#66BB6A]/15 px-3 py-2 text-[12px] text-[#66BB6A]">
-              <PlayCircle className="h-4 w-4" />
+            <div
+              className={`flex items-center justify-center gap-1.5 border-b px-3 py-2 text-[12px] ${
+                isScanPaused
+                  ? 'border-[#F57C00] bg-[#FFA726]/15 text-[#FFA726]'
+                  : 'border-[#388E3C] bg-[#66BB6A]/15 text-[#66BB6A]'
+              }`}
+            >
+              {isScanPaused ? (
+                <PauseCircle className="h-4 w-4" />
+              ) : (
+                <PlayCircle className="h-4 w-4" />
+              )}
               <span className="tabular-nums">{formatUptime(uptime)}</span>
+              {isScanPaused && <span>· 优选已暂停</span>}
             </div>
           ) : connected ? (
             <div className="flex items-center justify-center gap-1.5 border-b border-[#1976D2] bg-[#42A5F5]/15 px-3 py-2 text-[12px] text-[#42A5F5]">

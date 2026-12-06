@@ -75,6 +75,7 @@ interface RunningInstance {
   lb: LoadBalancer;
   forwardServer: ForwardServer;
   startTimeMs: number;
+  scanPaused: boolean;
 }
 
 function clamp(val: number, min: number, max: number): number {
@@ -84,6 +85,7 @@ function clamp(val: number, min: number, max: number): number {
 function emptyStatus(): StatusInfo {
   return {
     running: false,
+    scan_paused: false,
     uptime_secs: 0,
     health_check_interval: Math.floor(GLOBAL_CONFIG.healthCheckIntervalMs / 1000),
     next_health_check: 0,
@@ -181,7 +183,36 @@ export class ServiceState {
     if (this.instance.forwardServer.fault !== null) {
       return emptyStatus();
     }
-    return this.instance.lb.toStatusInfo(this.instance.startTimeMs);
+    return this.instance.lb.toStatusInfo(
+      this.instance.startTimeMs,
+      this.instance.scanPaused,
+    );
+  }
+
+  setScanPaused(paused: boolean): { success: boolean; paused: boolean; message: string } {
+    if (this.phase !== 'running' || !this.instance) {
+      return { success: false, paused: false, message: '服务未运行' };
+    }
+    if (this.instance.scanPaused === paused) {
+      return {
+        success: true,
+        paused,
+        message: paused ? '优选已处于暂停状态' : '优选已在运行中',
+      };
+    }
+    this.instance.scanPaused = paused;
+    if (paused) {
+      pushLog('INFO', '优选 IP 扫描已暂停，当前优选节点继续保持转发');
+    } else {
+      pushLog('INFO', '已恢复优选 IP 扫描');
+      this.notifyResume();
+    }
+    this.notifyStatusChange();
+    return {
+      success: true,
+      paused,
+      message: paused ? '优选已暂停' : '优选已恢复',
+    };
   }
 
   private notifyResume(): void {
@@ -317,12 +348,14 @@ export class ServiceState {
 
       const abortController = new AbortController();
       const startTimeMs = Date.now();
-      this.instance = {
+      const inst: RunningInstance = {
         abortController,
         lb,
         forwardServer,
         startTimeMs,
+        scanPaused: false,
       };
+      this.instance = inst;
       this.phase = 'running';
       savePersistedConfig(cfg);
       this.notifyStatusChange();
@@ -336,6 +369,7 @@ export class ServiceState {
         cfg.threads,
         cooldownUntil,
         markCooldown,
+        () => inst.scanPaused,
         abortController.signal,
       );
 
@@ -357,6 +391,7 @@ export class ServiceState {
     concurrency: number,
     cooldownUntil: Map<string, number>,
     markCooldown: (ip: string, ms: number) => void,
+    isScanPaused: () => boolean,
     signal: AbortSignal,
   ): Promise<void> {
     const resultCache: Array<{ ip: string; port: number; delay: number; colo: string | null; cachedAt: number }> = [];
@@ -383,6 +418,14 @@ export class ServiceState {
     const bgConcurrency = Math.max(2, Math.min(8, Math.floor(concurrency / 2)));
 
     while (!signal.aborted) {
+      if (isScanPaused()) {
+        if (inFlight.size > 0) {
+          await Promise.allSettled(inFlight);
+        }
+        await this.waitForResumeOrTimeout(signal, 60_000);
+        continue;
+      }
+
       tryFillFromCache();
 
       const needFill = !lb.shouldPause();
@@ -396,7 +439,7 @@ export class ServiceState {
       let skippedInSweep = 0;
       const now = Date.now();
 
-      while (inFlight.size < targetConcurrency && !signal.aborted) {
+      while (inFlight.size < targetConcurrency && !signal.aborted && !isScanPaused()) {
         const ip = ipPool.pop();
         if (!ip) break;
 
@@ -416,7 +459,7 @@ export class ServiceState {
         const singleProbe = !lb.primaryFull();
         const p = httpPingFast(ip, pingConfig, delayLimit, signal, singleProbe)
           .then((res) => {
-            if (signal.aborted) return;
+            if (signal.aborted || isScanPaused()) return;
             if (!res || res.coloMismatch) {
               markCooldown(ip, 20_000);
               return;

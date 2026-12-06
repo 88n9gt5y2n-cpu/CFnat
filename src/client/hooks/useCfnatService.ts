@@ -3,8 +3,9 @@ import type { ConfigData, LogEntry, StartParams, StatusData } from '../types';
 
 const STOPPED_STATUS: StatusData = {
   running: false,
+  scan_paused: false,
   uptime_secs: 0,
-  health_check_interval: 25,
+  health_check_interval: 15,
   next_health_check: 0,
   primary_count: 0,
   primary_target: 0,
@@ -21,9 +22,11 @@ export interface CfnatServiceHook {
   logs: LogEntry[];
   connected: boolean;
   isRunning: boolean;
+  isScanPaused: boolean;
   lastError: string | null;
   startService: (params: StartParams) => Promise<{ ok: boolean; error: string | null }>;
   stopService: () => Promise<{ ok: boolean; error: string | null }>;
+  toggleScanPause: () => Promise<{ ok: boolean; paused: boolean; error: string | null }>;
   fetchLogs: () => Promise<void>;
   clearLogs: () => Promise<boolean>;
 }
@@ -126,6 +129,7 @@ export function useCfnatService(): CfnatServiceHook {
   }, [connectStream, fetchLogs]);
 
   const isRunning = status?.running ?? false;
+  const isScanPaused = status?.scan_paused ?? false;
 
   useEffect(() => {
     const intervalMs = isRunning ? 2000 : 5000;
@@ -200,6 +204,43 @@ export function useCfnatService(): CfnatServiceHook {
     }
   }, [connectStream, fetchLogs]);
 
+  const toggleScanPause = useCallback(async (): Promise<{
+    ok: boolean;
+    paused: boolean;
+    error: string | null;
+  }> => {
+    setLastError(null);
+    const wantPause = !isScanPaused;
+    try {
+      const res = await fetch(wantPause ? '/api/scan/pause' : '/api/scan/resume', {
+        method: 'POST',
+      });
+      if (!res.ok) {
+        const err = `HTTP ${res.status}`;
+        setLastError(err);
+        return { ok: false, paused: isScanPaused, error: err };
+      }
+      const result = (await res.json()) as {
+        success: boolean;
+        paused?: boolean;
+        message?: string;
+      };
+      if (result.success) {
+        const paused = Boolean(result.paused);
+        setStatus((prev) => (prev ? { ...prev, scan_paused: paused } : prev));
+        await fetchLogs();
+        return { ok: true, paused, error: null };
+      }
+      const err = result.message && result.message.length > 0 ? result.message : null;
+      setLastError(err);
+      return { ok: false, paused: isScanPaused, error: err };
+    } catch (e) {
+      const err = e instanceof Error ? e.message : String(e);
+      setLastError(err);
+      return { ok: false, paused: isScanPaused, error: err };
+    }
+  }, [fetchLogs, isScanPaused]);
+
   const clearLogs = useCallback(async (): Promise<boolean> => {
     try {
       const res = await fetch('/api/logs/clear', { method: 'POST' });
@@ -222,9 +263,11 @@ export function useCfnatService(): CfnatServiceHook {
     logs,
     connected,
     isRunning,
+    isScanPaused,
     lastError,
     startService,
     stopService,
+    toggleScanPause,
     fetchLogs,
     clearLogs,
   };
